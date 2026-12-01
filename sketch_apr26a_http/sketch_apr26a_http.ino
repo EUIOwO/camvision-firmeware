@@ -25,7 +25,7 @@ static const char kApSsid[] = "CamVision-CAM";
 static const char kApPassword[] = "CamVision123";
 static const char kStreamBoundary[] = "camvisionframe";
 
-static const uint8_t kPacketMagic[4] = {'C', 'A', 'M', '0'};
+static const uint8_t kPacketMagic[4] = {'C', 'A', 'M', '1'};
 static const uint8_t kPacketTypeCapture = 1;
 static const uint8_t kPacketTypeStream = 2;
 static const uint8_t kPacketTypeControlAck = 3;
@@ -34,6 +34,9 @@ static const uint32_t kSerialStreamIntervalMs = 100; //串口相机视频流发�
 static const uint32_t kHttpStreamIntervalMs  = 30; //Http相机视频流发送周期
 static const uint32_t kStreamLeaseTimeoutMs = 3000;
 static const uint32_t kHttpWriteTimeoutMs = 1500;
+
+
+
 static const size_t kMaxCommandLength = 64;
 /// <summary>
 /// 与图像包及停流 ACK 分离，让上位机能明确识别参数设置结果。
@@ -42,13 +45,15 @@ static const uint8_t kPacketTypeSettingsResult = 4;
 
 WebServer g_server(80);
 
+static uint32_t g_serialFrameId = 0; //串口相机帧Id
+static uint32_t g_httpFrameId = 0; //http相机帧Id
+
 bool g_cameraReady = false;
 bool g_protocolActive = false;
 bool g_serialStreamEnabled = false;
 bool g_httpStreamActive = false;
 bool g_httpStreamStopRequested = false;
 
-uint32_t g_frameId = 0;
 uint32_t g_lastSerialFrameAt = 0;
 uint32_t g_lastStreamKeepaliveAt = 0;
 String g_commandBuffer;
@@ -65,13 +70,52 @@ static void writeUint32LE(uint32_t value)
     Serial.write(bytes, sizeof(bytes));
 }
 
+//CRC增量实现
+static uint16_t crc16Update(uint16_t crc, const uint8_t *data, size_t len)
+{
+    for(size_t i = 0; i < len; i++)
+    {
+        crc ^= static_cast<uint16_t>(data[i])<<8;
+        for(int bit = 0; bit < 8; bit++)
+        {
+            crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021) : static_cast<uint16_t>(crc << 1); 
+        }
+    }
+    return crc;
+}
+
+//发帧代码合并实现
+static void writeSerialFrame(uint8_t type, uint32_t id, const uint8_t *payload, uint32_t len)
+{
+    uint8_t header[9];
+    header[0] = type;
+    header[1] = uint8_t(id);
+    header[2] = uint8_t(id >> 8);
+    header[3] = uint8_t(id >> 16); 
+    header[4] = uint8_t(id >> 24);
+    header[5] = uint8_t(len);      
+    header[6] = uint8_t(len >> 8);
+    header[7] = uint8_t(len >> 16);
+    header[8] = uint8_t(len >> 24);
+
+    uint16_t crc = crc16Update(0xFFFF, header, sizeof(header));
+    if(len > 0)
+    {
+        crc = crc16Update(crc, payload, len);
+    }
+
+    const uint8_t trailer[2] = {uint8_t(crc & 0xFF), uint8_t(crc >> 8)};
+
+    Serial.write(kPacketMagic, sizeof(kPacketMagic));
+    Serial.write(header, sizeof(header));
+    if(len > 0) Serial.write(payload, len);
+    Serial.write(trailer, sizeof(trailer));
+    Serial.flush();
+}
+
 static void sendControlAck(uint32_t requestId)
 {
-    Serial.write(kPacketMagic, sizeof(kPacketMagic));
-    Serial.write(kPacketTypeControlAck);
-    writeUint32LE(requestId);
-    writeUint32LE(0);
-    Serial.flush();
+    writeSerialFrame(kPacketTypeControlAck, requestId, nullptr, 0);
 }
 
 static camera_fb_t *captureFrameWithRetry(uint8_t retries = 5, uint16_t delayMs = 120)
@@ -150,16 +194,10 @@ static bool applySensorSettings(framesize_t size,
 /// <summary>
 /// 使用二进制确认，避免普通文本污染串口图像协议。
 /// </summary>
-static void sendSettingsResult(uint32_t id, uint8_t status,
-                               uint8_t size, uint8_t v, uint8_t h)
+static void sendSettingsResult(uint32_t id, uint8_t status, uint8_t size, uint8_t v, uint8_t h)
 {
     const uint8_t body[4] = {status, size, v, h};
-    Serial.write(kPacketMagic, sizeof(kPacketMagic));
-    Serial.write(kPacketTypeSettingsResult);
-    writeUint32LE(id);
-    writeUint32LE(sizeof(body));
-    Serial.write(body, sizeof(body));
-    Serial.flush();
+    writeSerialFrame(kPacketTypeSettingsResult, id, body, sizeof(body));
 }
 
 /// <summary>
@@ -213,15 +251,9 @@ static void sendSerialFrame(uint8_t packetType)
         return;
     }
 
-    const uint32_t frameId = g_frameId++;
-    const uint32_t frameLength = fb->len;
-
-    Serial.write(kPacketMagic, sizeof(kPacketMagic));
-    Serial.write(packetType);
-    writeUint32LE(frameId);
-    writeUint32LE(frameLength);
-    Serial.write(fb->buf, frameLength);
-    Serial.flush();
+    const uint32_t frameId = g_serialFrameId;
+    writeSerialFrame(packetType, frameId, fb->buf, fb->len);
+    g_serialFrameId++;
 
     esp_camera_fb_return(fb);
 }
@@ -410,7 +442,7 @@ static bool sendMjpegFrame(WiFiClient &client)
         return false;
     }
 
-    const uint32_t frameId = g_frameId++;
+    const uint32_t frameId = g_httpFrameId;
     const uint32_t frameLength = fb->len;
     char partHeader[192];
     const int headerLength = snprintf(
@@ -425,9 +457,7 @@ static bool sendMjpegFrame(WiFiClient &client)
                 static_cast<unsigned long>(frameId));
 
     bool okay = headerLength > 0 &&
-            writeClientBytes(client,
-                             reinterpret_cast<const uint8_t *>(partHeader),
-                             static_cast<size_t>(headerLength));
+            writeClientBytes(client, reinterpret_cast<const uint8_t *>(partHeader), static_cast<size_t>(headerLength));
 
     if (okay) {
         okay = writeClientBytes(client, fb->buf, frameLength);
@@ -435,8 +465,11 @@ static bool sendMjpegFrame(WiFiClient &client)
 
     if (okay) {
         static const uint8_t kPartTerminator[] = {'\r', '\n'};
-        okay = writeClientBytes(client, kPartTerminator,
-                                sizeof(kPartTerminator));
+        okay = writeClientBytes(client, kPartTerminator, sizeof(kPartTerminator));
+    }
+
+    if(okay){
+        g_httpFrameId++;
     }
 
     esp_camera_fb_return(fb);
@@ -533,6 +566,7 @@ static void startHttpServer()
     Serial.println(WiFi.softAPIP());
     Serial.println("HTTP endpoints: /capture, /stream");
 }
+
 
 void setup()
 {
