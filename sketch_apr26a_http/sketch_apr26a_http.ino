@@ -631,11 +631,18 @@ void setup()
     }
 
     g_lastSerialFrameAt = millis();
-    startHttpServer();
+    
 }
 
 void loop()
 {
+    static bool httpStarted = false;
+    if(!httpStarted)
+    {
+        httpStarted = true;
+        startHttpServer();
+    }
+
     pollSerialCommands();
     g_server.handleClient();
 
